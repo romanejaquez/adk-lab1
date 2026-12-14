@@ -317,7 +317,7 @@ Because `content_builder` declares `input_schema=ResearchFindings`, the orchestr
 
 Each specialist runs as its own A2A HTTP microservice so teams can scale, version, and redeploy agents independently. In ADK 2.0, `RemoteA2aAgent` connects to each service's well-known agent card (`AGENT_CARD_WELL_KNOWN_PATH`).
 
-Start `agents/orchestrator/agent.py` with the imports and explicit `RemoteA2aAgent` definitions for each specialist service:
+Open `agents/orchestrator/agent.py` and replace its contents with the imports and explicit `RemoteA2aAgent` definitions for each specialist service:
 
 ```python
 import json
@@ -406,7 +406,7 @@ content_builder = RemoteA2aAgent(
 
 ## Step 8: The Feedback Router (`@node` and `FunctionNode`)
 
-Next in `agents/orchestrator/agent.py`, add two lightweight adapter nodes (`prepare_request` and `capture_findings`) plus the deterministic `feedback_router` wrapped in `FunctionNode` with `RetryConfig`:
+Append the adapter nodes (`prepare_request`, `capture_findings`) and the deterministic `feedback_router` (wrapped in `FunctionNode` with `RetryConfig`) to `agents/orchestrator/agent.py`:
 
 ```python
 def _extract_text(raw: Any) -> str:
@@ -480,37 +480,52 @@ def _route_judge(
     iteration: int,
     latest_findings: dict,
 ) -> Event:
-    """Controls the Researcher <-> Judge refinement loop."""
+    """Inspects JudgeFeedback and decides whether to retry research or proceed to content building."""
+    # 1. Read and validate the Judge's structured verdict (status: "pass" | "fail", feedback: str)
     raw = _resolve_agent_output(ctx, node_input, "judge")
     verdict = _parse_model(raw, JudgeFeedback)
     next_iteration = iteration + 1
 
+    # 2. Exit the loop if the Judge approved the research OR we hit the retry cap
     if verdict.status == "pass" or next_iteration >= MAX_ITERATIONS:
         return Event(
-            route="pass",
+            route="pass",  # Matches the "pass": content_builder edge in Workflow
             content=_json_content(latest_findings),
             output=latest_findings,
             state={"iteration": next_iteration},
         )
 
+    # 3. Otherwise, package the Judge's critique into a new ResearchRequest and loop back
     retry_payload = ResearchRequest(
         topic=topic,
         revision_feedback=verdict.feedback,
     ).model_dump()
     return Event(
-        route="retry",
+        route="retry",  # Matches the "retry": researcher edge in Workflow
         content=_json_content(retry_payload),
         output=retry_payload,
         state={"iteration": next_iteration},
     )
 
 
+# Wrap _route_judge in FunctionNode so we can attach a RetryConfig directly to the router node
 feedback_router = FunctionNode(
     func=_route_judge,
     name="feedback_router",
     retry_config=RetryConfig(max_attempts=2),
 )
 ```
+
+### How `_route_judge` Works
+
+`_route_judge` is a **pure Python router** (zero LLM tokens) that controls the `researcher` ↔ `judge` refinement loop:
+
+1. **Parameter injection**: ADK 2.0 automatically passes the workflow `ctx: Context`, the Judge's output as `node_input`, and the state keys saved by earlier nodes (`topic`, `iteration`, and `latest_findings`).
+2. **Verdict validation**: `_parse_model` validates the Judge's response against `JudgeFeedback` so routing decisions are type-safe.
+3. **Deterministic branching via `Event(route=...)`**:
+   * **`route="pass"`**: Triggered when `verdict.status == "pass"` or `next_iteration >= MAX_ITERATIONS` (preventing infinite loops). It forwards the checkpointed `latest_findings` to `content_builder`.
+   * **`route="retry"`**: Triggered when the Judge finds gaps. It constructs a new `ResearchRequest` carrying `revision_feedback=verdict.feedback` and routes back to `researcher`.
+4. **`FunctionNode` with `RetryConfig`**: Wrapping `_route_judge` in `FunctionNode` (instead of `@node`) lets you attach `RetryConfig(max_attempts=2)` so transient parsing or state glitches retry automatically.
 
 ### Key Concept: Automatic Parameter Injection
 
