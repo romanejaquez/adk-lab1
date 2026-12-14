@@ -114,6 +114,7 @@ Create `shared/__init__.py` (empty) and `shared/schemas.py` so every agent and w
 from typing import Literal
 from pydantic import BaseModel, Field
 
+# TODO: Add the Pydantic models ResearchRequest, ResearchFindings and JudgeFeedback
 
 class ResearchRequest(BaseModel):
     topic: str = Field(description="Course topic requested by the learner.")
@@ -161,10 +162,14 @@ Open `agents/researcher/agent.py` and replace its contents with:
 import os
 from google.adk.agents import Agent
 from google.adk.tools import google_search
-from schemas import ResearchFindings, ResearchRequest
+from schemas import ResearchRequest
 
 MODEL = os.environ.get("MODEL", "gemini-2.5-flash")
 
+# Note: Vertex AI does not allow combining `tools=[google_search]` with
+# `output_schema` (controlled generation) on Gemini 2.5 Flash. Instead, we
+# instruct the researcher to return JSON matching ResearchFindings, which the
+# orchestrator's `capture_findings` node validates against the Pydantic schema.
 researcher = Agent(
     name="researcher",
     model=MODEL,
@@ -172,19 +177,25 @@ researcher = Agent(
     static_instruction=(
         "You are an expert technical researcher. Use `google_search` to gather "
         "accurate, current facts, core concepts, and authoritative sources. "
-        "If `revision_feedback` is present, target those exact gaps."
+        "If `revision_feedback` is present, target those exact gaps.\n\n"
+        "Respond ONLY with a valid JSON object matching this exact structure:\n"
+        '{\n'
+        '  "topic": "string",\n'
+        '  "summary": "string",\n'
+        '  "key_concepts": ["string"],\n'
+        '  "sources": ["string"]\n'
+        "}"
     ),
     input_schema=ResearchRequest,
-    output_schema=ResearchFindings,
     tools=[google_search],
 )
 
 root_agent = researcher
 ```
 
-### Key Concept: Typed Tool-Using Nodes
+### Key Concept: Grounded Search + Edge-Level Schema Validation
 
-Pairing `input_schema=ResearchRequest` and `output_schema=ResearchFindings` with `tools=[google_search]` turns `researcher` into a self-contained graph node with a strict I/O contract instead of free-form prose.
+Vertex AI disallows combining `tools=[google_search]` with `output_schema` (controlled generation) in the same Gemini 2.5 Flash request. By keeping `researcher` focused on `input_schema=ResearchRequest` + `tools=[google_search]` and validating its JSON output at the orchestrator's `capture_findings` edge against `ResearchFindings`, you keep both live Google Search grounding and strict Pydantic contracts.
 
 ---
 
@@ -306,9 +317,10 @@ Because `content_builder` declares `input_schema=ResearchFindings`, the orchestr
 
 Each specialist runs as its own A2A HTTP microservice so teams can scale, version, and redeploy agents independently. In ADK 2.0, `RemoteA2aAgent` connects to each service's well-known agent card (`AGENT_CARD_WELL_KNOWN_PATH`).
 
-Start `agents/orchestrator/agent.py` with the imports, helper, and remote node definitions:
+Start `agents/orchestrator/agent.py` with the imports and explicit `RemoteA2aAgent` definitions for each specialist service:
 
 ```python
+import json
 import os
 import re
 from typing import Any, TypeVar
@@ -330,57 +342,63 @@ from schemas import JudgeFeedback, ResearchFindings, ResearchRequest
 MAX_ITERATIONS = 3
 T = TypeVar("T", bound=BaseModel)
 
-
-def _card_url(card_env_key: str, base_env_key: str, default_port: int) -> str:
-    """Resolves the A2A agent card URL from starter or codelab env vars."""
-    if card_url := os.environ.get(card_env_key):
-        return card_url
-    base = os.environ.get(base_env_key, f"http://localhost:{default_port}").rstrip("/")
-    if base.endswith(".json"):
-        return base
-    return f"{base}/a2a/agent{AGENT_CARD_WELL_KNOWN_PATH}"
+# --- Remote A2A Agents ---
 
 
-def _build_remote_agent(
-    name: str,
-    description: str,
-    card_env_key: str,
-    base_env_key: str,
-    default_port: int,
-) -> RemoteA2aAgent:
-    url = _card_url(card_env_key, base_env_key, default_port)
-    kwargs: dict[str, Any] = {
-        "name": name,
-        "description": description,
-        "agent_card": url,
-    }
-    if not url.startswith(("http://localhost", "http://127.0.0.1")):
-        kwargs["httpx_client"] = create_authenticated_client(url)
-    return RemoteA2aAgent(**kwargs)
+def forward_latest_payload(
+    ctx: Any,
+    _agent_name: str,
+    part_converter: Any,
+) -> tuple[list[Any], str | None]:
+    """Forwards only the preceding node's JSON payload over A2A (no history wrapper)."""
+    for event in reversed(ctx.session.events):
+        if event.content and event.content.parts:
+            parts = []
+            for part in event.content.parts:
+                converted = part_converter(part)
+                if isinstance(converted, list):
+                    parts.extend(converted)
+                elif converted is not None:
+                    parts.append(converted)
+            if parts:
+                return parts, None
+    return [], None
 
 
-researcher = _build_remote_agent(
+researcher_url = os.environ.get(
+    "RESEARCHER_AGENT_CARD_URL",
+    f"http://localhost:8001/a2a/agent{AGENT_CARD_WELL_KNOWN_PATH}",
+)
+researcher = RemoteA2aAgent(
     name="researcher",
     description="Remote A2A researcher backed by Google Search.",
-    card_env_key="RESEARCHER_AGENT_CARD_URL",
-    base_env_key="RESEARCHER_AGENT_URL",
-    default_port=8001,
+    agent_card=researcher_url,
+    httpx_client=create_authenticated_client(researcher_url),
+    context_builder=forward_latest_payload,
 )
 
-judge = _build_remote_agent(
+judge_url = os.environ.get(
+    "JUDGE_AGENT_CARD_URL",
+    f"http://localhost:8002/a2a/agent{AGENT_CARD_WELL_KNOWN_PATH}",
+)
+judge = RemoteA2aAgent(
     name="judge",
     description="Remote A2A quality gate returning JudgeFeedback.",
-    card_env_key="JUDGE_AGENT_CARD_URL",
-    base_env_key="JUDGE_AGENT_URL",
-    default_port=8002,
+    agent_card=judge_url,
+    httpx_client=create_authenticated_client(judge_url),
+    context_builder=forward_latest_payload,
 )
 
-content_builder = _build_remote_agent(
+content_builder_url = os.environ.get(
+    "CONTENT_BUILDER_AGENT_CARD_URL",
+    f"http://localhost:8003/a2a/agent{AGENT_CARD_WELL_KNOWN_PATH}",
+)
+content_builder = RemoteA2aAgent(
     name="content_builder",
     description="Remote A2A course module generator.",
-    card_env_key="CONTENT_BUILDER_AGENT_CARD_URL",
-    base_env_key="CONTENT_BUILDER_AGENT_URL",
-    default_port=8003,
+    agent_card=content_builder_url,
+    httpx_client=create_authenticated_client(content_builder_url),
+    context_builder=forward_latest_payload,
 )
 ```
 
@@ -409,23 +427,47 @@ def _parse_model(raw: Any, model_cls: type[T]) -> T:
     return model_cls.model_validate_json(fenced)
 
 
+def _json_content(payload: dict) -> types.Content:
+    """Wraps a JSON payload in Content so RemoteA2aAgent forwards it over A2A."""
+    return types.Content(role="user", parts=[types.Part(text=json.dumps(payload))])
+
+
+def _resolve_agent_output(ctx: Context, node_input: Any, author: str) -> Any:
+    """Returns node_input, or falls back to the remote agent's latest session event."""
+    if node_input is not None:
+        return node_input
+    for event in reversed(ctx.session.events):
+        if event.author != author:
+            continue
+        if event.error_message:
+            raise RuntimeError(f"Remote agent '{author}' failed: {event.error_message}")
+        if event.content and event.content.parts:
+            text = _extract_text(event.content)
+            if text:
+                return text
+    raise RuntimeError(f"Remote agent '{author}' returned no output.")
+
+
 @node(name="prepare_request")
 def prepare_request(node_input: Any) -> Event:
     """Converts initial user Content from START into a typed ResearchRequest."""
     topic = _extract_text(node_input)
-    req = ResearchRequest(topic=topic)
+    payload = ResearchRequest(topic=topic).model_dump()
     return Event(
-        output=req.model_dump(),
+        content=_json_content(payload),
+        output=payload,
         state={"topic": topic, "iteration": 0},
     )
 
 
 @node(name="capture_findings")
-def capture_findings(node_input: Any) -> Event:
+def capture_findings(ctx: Context, node_input: Any) -> Event:
     """Forwards typed findings to Judge while checkpointing the latest copy."""
-    findings = _parse_model(node_input, ResearchFindings)
+    raw = _resolve_agent_output(ctx, node_input, "researcher")
+    findings = _parse_model(raw, ResearchFindings)
     payload = findings.model_dump()
     return Event(
+        content=_json_content(payload),
         output=payload,
         state={"latest_findings": payload},
     )
@@ -439,23 +481,26 @@ def _route_judge(
     latest_findings: dict,
 ) -> Event:
     """Controls the Researcher <-> Judge refinement loop."""
-    verdict = _parse_model(node_input, JudgeFeedback)
+    raw = _resolve_agent_output(ctx, node_input, "judge")
+    verdict = _parse_model(raw, JudgeFeedback)
     next_iteration = iteration + 1
 
     if verdict.status == "pass" or next_iteration >= MAX_ITERATIONS:
         return Event(
             route="pass",
+            content=_json_content(latest_findings),
             output=latest_findings,
             state={"iteration": next_iteration},
         )
 
-    retry_req = ResearchRequest(
+    retry_payload = ResearchRequest(
         topic=topic,
         revision_feedback=verdict.feedback,
-    )
+    ).model_dump()
     return Event(
         route="retry",
-        output=retry_req.model_dump(),
+        content=_json_content(retry_payload),
+        output=retry_payload,
         state={"iteration": next_iteration},
     )
 
@@ -499,7 +544,11 @@ root_agent = course_workflow
 app = App(name="orchestrator", root_agent=root_agent)
 ```
 
-### Optional Extension: Parallel Fan-Out with `JoinNode`
+---
+
+## Optional Step: Parallel Fan-Out with `JoinNode`
+
+> **Note:** This step is optional. Skip ahead to **Step 10: Run Locally** if you are short on time.
 
 For workshops with extra time, you can split research into two concurrent A2A services (`concepts_researcher` and `examples_researcher`) and synchronize them with `JoinNode`:
 
